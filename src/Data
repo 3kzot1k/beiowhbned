@@ -1,0 +1,566 @@
+#include "State.hpp"
+#include "../Common.hpp"
+#include "../Math/Calculator.hpp"
+#include <Geode/utils/async.hpp>
+#include <asp/fs/fs.hpp>
+#include <fstream>
+#include <thread>
+#include <algorithm>
+#include <ctime>
+
+using namespace geode::prelude;
+
+// 全局状态与数据缓存定义
+std::map<std::string, FrameWindowPreset> g_windowPresets;   // 窗口颜色预设
+std::map<std::string, LabelPreset> g_labelPresets;          // 标签区间与音效预设
+std::map<std::string, FrameAction> g_frameActions;          // 核心帧动作 Map
+std::vector<FrameAction> g_tickActionsCache;                // 按帧排序的快速只读缓存（供 PlayLayer 遍历）
+std::vector<FrameAction> g_validActions;                    // 参与 L* 求解的有效操作列表
+
+bool g_modEnabled = true;                                   // Mod 总开关
+bool g_showBase = true, g_showN = false, g_showF = false, g_showC = false;
+bool g_showNF = false, g_showNC = false, g_showFC = false, g_showNFC = false;
+bool g_forcePrecRedraw = true;                              // 强制重绘 Precision HUD 标记
+int g_finalLStarDisplayMode = 0;                            // 编辑器顶部 L* 切换显示模式
+
+// L* 计算参数
+double g_macroFps = DEFAULT_MACRO_FPS;
+double g_respawnTime = DEFAULT_RESPAWN_TIME;
+double g_targetTime = DEFAULT_TARGET_TIME;
+double g_kT = DEFAULT_K_T;
+double g_kU = DEFAULT_K_U;
+double g_kC = DEFAULT_K_C;
+
+float g_markerCircleScale = DEFAULT_MARKER_CIRCLE_SCALE;
+float g_markerTextScale = DEFAULT_MARKER_TEXT_SCALE;
+float g_hudTextScale = DEFAULT_HUD_TEXT_SCALE;
+float g_hudLineSpacing = DEFAULT_HUD_LINE_SPACING;
+float g_precTextScale = DEFAULT_PREC_TEXT_SCALE;
+float g_precLineSpacing = DEFAULT_PREC_LINE_SPACING;
+
+bool g_showInputTimeline = DEFAULT_SHOW_INPUT_TIMELINE;
+bool g_showHudLabels = DEFAULT_SHOW_HUD_LABELS;
+bool g_autoSaveEnabled = DEFAULT_AUTO_SAVE_ENABLED;
+int g_autoSaveInterval = DEFAULT_AUTO_SAVE_INTERVAL;
+bool g_playAudio = DEFAULT_PLAY_AUDIO;
+
+std::atomic<uint64_t> g_actionsRevision{ 1 };
+
+void saveVisualSettings() {
+    Mod::get()->setSavedValue("visual-marker-circle-scale", static_cast<double>(g_markerCircleScale));
+    Mod::get()->setSavedValue("visual-marker-text-scale", static_cast<double>(g_markerTextScale));
+    Mod::get()->setSavedValue("visual-hud-text-scale", static_cast<double>(g_hudTextScale));
+    Mod::get()->setSavedValue("visual-hud-line-spacing", static_cast<double>(g_hudLineSpacing));
+    Mod::get()->setSavedValue("visual-prec-text-scale", static_cast<double>(g_precTextScale));
+    Mod::get()->setSavedValue("visual-prec-line-spacing", static_cast<double>(g_precLineSpacing));
+    Mod::get()->setSavedValue("visual-show-input-timeline", g_showInputTimeline);
+    Mod::get()->setSavedValue("visual-show-hud-labels", g_showHudLabels);
+}
+
+void resetVisualSettingsToDefault() {
+    g_markerCircleScale = DEFAULT_MARKER_CIRCLE_SCALE;
+    g_markerTextScale = DEFAULT_MARKER_TEXT_SCALE;
+    g_hudTextScale = DEFAULT_HUD_TEXT_SCALE;
+    g_hudLineSpacing = DEFAULT_HUD_LINE_SPACING;
+    g_precTextScale = DEFAULT_PREC_TEXT_SCALE;
+    g_precLineSpacing = DEFAULT_PREC_LINE_SPACING;
+    g_showInputTimeline = DEFAULT_SHOW_INPUT_TIMELINE;
+    g_showHudLabels = DEFAULT_SHOW_HUD_LABELS;
+    saveVisualSettings();
+    triggerVisualRefresh();
+}
+
+// 多线程计算同步原子变量
+std::atomic<int> g_calcId{ 0 };                             // 当前计算任务唯一 ID
+std::atomic<bool> g_isCalculating{ false };                 // 是否正在计算中
+std::atomic<float> g_calcProgress{ 0.0f };                  // 总体百分比计算进度
+std::atomic<bool> g_isLStarDirty{ false };                  // 参数/动作改动标记（驱动 UI 变红）
+std::chrono::steady_clock::time_point g_lastAutoSaveTime = std::chrono::steady_clock::now();
+
+// 8 个不同模式的逐帧精度曲线结果数组
+std::vector<double> g_vBase, g_vN, g_vF, g_vC, g_vNF, g_vNC, g_vFC, g_vNFC;
+
+void resetCalcSettingsToDefault() {
+    if (g_macroFps != DEFAULT_MACRO_FPS || g_respawnTime != DEFAULT_RESPAWN_TIME ||
+        g_targetTime != DEFAULT_TARGET_TIME || g_kT != DEFAULT_K_T ||
+        g_kU != DEFAULT_K_U || g_kC != DEFAULT_K_C) {
+        g_isLStarDirty = true;
+    }
+    g_macroFps = DEFAULT_MACRO_FPS;
+    g_respawnTime = DEFAULT_RESPAWN_TIME;
+    g_targetTime = DEFAULT_TARGET_TIME;
+    g_kT = DEFAULT_K_T;
+    g_kU = DEFAULT_K_U;
+    g_kC = DEFAULT_K_C;
+    saveSettings();
+}
+
+void loadModData() {
+    static bool s_loaded = false;
+    if (s_loaded) return;
+    s_loaded = true;
+
+    g_windowPresets = Mod::get()->getSavedValue<std::map<std::string, FrameWindowPreset>>("window-presets");
+    g_labelPresets = Mod::get()->getSavedValue<std::map<std::string, LabelPreset>>("label-presets-v2");
+    g_macroFps = Mod::get()->getSavedValue<double>("macro-fps", DEFAULT_MACRO_FPS);
+    g_respawnTime = Mod::get()->getSavedValue<double>("calc-respawn-time", DEFAULT_RESPAWN_TIME);
+    g_targetTime = Mod::get()->getSavedValue<double>("calc-target-time", DEFAULT_TARGET_TIME);
+    g_kT = Mod::get()->getSavedValue<double>("calc-kt", DEFAULT_K_T);
+    g_kU = Mod::get()->getSavedValue<double>("calc-ku", DEFAULT_K_U);
+    g_kC = Mod::get()->getSavedValue<double>("calc-kc", DEFAULT_K_C);
+
+    g_modEnabled = Mod::get()->getSavedValue<bool>("mod-enabled", true);
+    g_showBase = Mod::get()->getSavedValue<bool>("show-base", true);
+    g_showN = Mod::get()->getSavedValue<bool>("show-n", false);
+    g_showF = Mod::get()->getSavedValue<bool>("show-f", false);
+    g_showC = Mod::get()->getSavedValue<bool>("show-c", false);
+    g_showNF = Mod::get()->getSavedValue<bool>("show-nf", false);
+    g_showNC = Mod::get()->getSavedValue<bool>("show-nc", false);
+    g_showFC = Mod::get()->getSavedValue<bool>("show-fc", false);
+    g_showNFC = Mod::get()->getSavedValue<bool>("show-nfc", false);
+
+    g_markerCircleScale = static_cast<float>(Mod::get()->getSavedValue<double>("visual-marker-circle-scale", DEFAULT_MARKER_CIRCLE_SCALE));
+    g_markerTextScale = static_cast<float>(Mod::get()->getSavedValue<double>("visual-marker-text-scale", DEFAULT_MARKER_TEXT_SCALE));
+    g_hudTextScale = static_cast<float>(Mod::get()->getSavedValue<double>("visual-hud-text-scale", DEFAULT_HUD_TEXT_SCALE));
+    g_hudLineSpacing = static_cast<float>(Mod::get()->getSavedValue<double>("visual-hud-line-spacing", DEFAULT_HUD_LINE_SPACING));
+    g_precTextScale = static_cast<float>(Mod::get()->getSavedValue<double>("visual-prec-text-scale", DEFAULT_PREC_TEXT_SCALE));
+    g_precLineSpacing = static_cast<float>(Mod::get()->getSavedValue<double>("visual-prec-line-spacing", DEFAULT_PREC_LINE_SPACING));
+    g_showInputTimeline = Mod::get()->getSavedValue<bool>("visual-show-input-timeline", DEFAULT_SHOW_INPUT_TIMELINE);
+    g_showHudLabels = Mod::get()->getSavedValue<bool>("visual-show-hud-labels", DEFAULT_SHOW_HUD_LABELS);
+    g_autoSaveEnabled = Mod::get()->getSavedValue<bool>("auto-save-enabled", DEFAULT_AUTO_SAVE_ENABLED);
+    g_autoSaveInterval = std::max(1, Mod::get()->getSavedValue<int>("auto-save-interval", DEFAULT_AUTO_SAVE_INTERVAL));
+    g_playAudio = Mod::get()->getSavedValue<bool>("play-audio", DEFAULT_PLAY_AUDIO);
+
+    for (int i = 0; i <= 99; i++) {
+        std::string key = std::to_string(i);
+        if (!g_labelPresets.contains(key)) {
+            LabelPreset p;
+            p.id = i;
+            p.useIF = false;
+            p.minWindowStr = "";
+            p.maxWindowStr = "";
+            p.minIFStr = "";
+            p.maxIFStr = "";
+            p.text = std::to_string(i);
+            p.audioPath = "";
+            p.color = { 1.f, 1.f, 1.f, 1.f };
+            p.showInHud = false;
+            p.updateBounds();
+            g_labelPresets[key] = p;
+        }
+    }
+}
+
+void saveSettings() {
+    Mod::get()->setSavedValue("window-presets", g_windowPresets);
+    Mod::get()->setSavedValue("label-presets-v2", g_labelPresets);
+    Mod::get()->setSavedValue("macro-fps", g_macroFps);
+    Mod::get()->setSavedValue("calc-respawn-time", g_respawnTime);
+    Mod::get()->setSavedValue("calc-target-time", g_targetTime);
+    Mod::get()->setSavedValue("calc-kt", g_kT);
+    Mod::get()->setSavedValue("calc-ku", g_kU);
+    Mod::get()->setSavedValue("calc-kc", g_kC);
+
+    Mod::get()->setSavedValue("mod-enabled", g_modEnabled);
+    Mod::get()->setSavedValue("show-base", g_showBase);
+    Mod::get()->setSavedValue("show-n", g_showN);
+    Mod::get()->setSavedValue("show-f", g_showF);
+    Mod::get()->setSavedValue("show-c", g_showC);
+    Mod::get()->setSavedValue("show-nf", g_showNF);
+    Mod::get()->setSavedValue("show-nc", g_showNC);
+    Mod::get()->setSavedValue("show-fc", g_showFC);
+    Mod::get()->setSavedValue("show-nfc", g_showNFC);
+    Mod::get()->setSavedValue("auto-save-enabled", g_autoSaveEnabled);
+    Mod::get()->setSavedValue("auto-save-interval", g_autoSaveInterval);
+    Mod::get()->setSavedValue("play-audio", g_playAudio);
+
+    saveVisualSettings();
+}
+
+void updateTickCache() {
+    g_tickActionsCache.clear();
+    g_tickActionsCache.reserve(g_frameActions.size());
+    for (const auto& [k, v] : g_frameActions) {
+        g_tickActionsCache.push_back(v);
+    }
+    std::stable_sort(g_tickActionsCache.begin(), g_tickActionsCache.end(), [](const FrameAction& a, const FrameAction& b) {
+        return a.frame < b.frame;
+        });
+    g_actionsRevision.fetch_add(1, std::memory_order_relaxed);
+}
+
+void saveFrames() {
+    if (g_isCalculating.load()) {
+        stopGlobalRecalc();
+    }
+    g_isLStarDirty = true;
+    updateTickCache();
+}
+
+void doAutoSave(GJGameLevel* level) {
+    if (!g_autoSaveEnabled || g_frameActions.empty()) return;
+
+    // 更新自动保存时间戳
+    g_lastAutoSaveTime = std::chrono::steady_clock::now();
+
+    std::vector<FrameAction> exportList;
+    exportList.reserve(g_frameActions.size());
+    for (auto& [k, v] : g_frameActions) {
+        exportList.push_back(v);
+    }
+
+    // 安全获取关卡名称
+    std::string levelName = "UnknownLevel";
+    if (level && level->m_levelName.c_str() && strlen(level->m_levelName.c_str()) > 0) {
+        levelName = level->m_levelName.c_str();
+    }
+    double fps = g_macroFps;
+
+    // 统一使用规范的存档目录 SaveDir
+    auto baseDir = Mod::get()->getSaveDir();
+
+    geode::async::runtime().spawnBlocking<void>([exportList = std::move(exportList), levelName, fps, baseDir]() mutable {
+        try {
+            std::stable_sort(exportList.begin(), exportList.end(), [](const FrameAction& a, const FrameAction& b) {
+                return a.frame < b.frame;
+                });
+
+            auto t = std::time(nullptr);
+            std::tm tm{};
+#if defined(GEODE_IS_WINDOWS)
+            localtime_s(&tm, &t);
+#else
+            localtime_r(&t, &tm);
+#endif
+            std::string timeStr = fmt::format("{:04d}-{:02d}-{:02d}_{:02d}-{:02d}-{:02d}",
+                tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+
+            // 清洗文件名，强制强转为 unsigned char 避免非 ASCII 字符引发未定义行为
+            std::string cleanLevelName = "";
+            for (char c : levelName) {
+                if (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' || c == '-' || c == '_') {
+                    cleanLevelName += c;
+                }
+            }
+            if (cleanLevelName.empty()) cleanLevelName = "Level";
+
+            auto saveDir = baseDir / "Autosaves";
+            if (auto res = asp::fs::createDirAll(saveDir); !res) {
+                geode::log::error("Failed to create autosave directory: {}", res.unwrapErr());
+                return;
+            }
+
+            auto filepath = saveDir / fmt::format("{}_{}.fwc", cleanLevelName, timeStr);
+
+            std::ofstream f(filepath.string(), std::ios::binary);
+            if (!f.is_open()) {
+                geode::log::error("Failed to open autosave file for writing: {}", filepath.string());
+                return;
+            }
+
+            f.write("FWC2", 4);
+            f.write(reinterpret_cast<const char*>(&fps), sizeof(double));
+            uint32_t count = static_cast<uint32_t>(exportList.size());
+            f.write(reinterpret_cast<const char*>(&count), sizeof(uint32_t));
+
+            for (const auto& act : exportList) {
+                int32_t frame = act.frame;
+                double frameWindow = act.frameWindow;
+                uint8_t flags = (act.shouldDraw ? 1 : 0)
+                    | (act.isPlayer2 ? 2 : 0)
+                    | (act.isHold ? 4 : 0);
+                int32_t ifCount = act.ifCount;
+
+                f.write(reinterpret_cast<const char*>(&frame), sizeof(int32_t));
+                f.write(reinterpret_cast<const char*>(&frameWindow), sizeof(double));
+                f.write(reinterpret_cast<const char*>(&flags), sizeof(uint8_t));
+                f.write(reinterpret_cast<const char*>(&ifCount), sizeof(int32_t));
+            }
+            f.close();
+            geode::Loader::get()->queueInMainThread([]() {
+                geode::Notification::create("Auto-saved FWC", geode::NotificationIcon::Success)->show();
+                });
+        }
+        catch (const std::exception& e) {
+            geode::log::error("Autosave exception: {}", e.what());
+        }
+        });
+}
+
+$on_mod(Loaded) {
+    loadModData();
+}
+#pragma once
+#include "Types.hpp"
+#include <map>
+#include <vector>
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <sstream>
+#include <iomanip>
+#include <cmath>
+#include <cstdint>
+
+extern std::map<std::string, FrameWindowPreset> g_windowPresets;
+extern std::map<std::string, LabelPreset> g_labelPresets;
+extern std::map<std::string, FrameAction> g_frameActions;
+extern std::vector<FrameAction> g_tickActionsCache;
+extern std::vector<FrameAction> g_validActions;
+
+extern double g_macroFps;
+extern bool g_modEnabled;
+extern bool g_showBase, g_showN, g_showF, g_showC, g_showNF, g_showNC, g_showFC, g_showNFC;
+extern bool g_forcePrecRedraw;
+extern int g_finalLStarDisplayMode;
+extern double g_respawnTime;      // 死亡到复活时间 (秒)
+extern double g_targetTime;       // 目标求解时间 (秒)
+extern double g_kT;               // Nerve 常数
+extern double g_kU;               // Fatigue 常数
+extern double g_kC;               // CPS 常数
+
+extern float g_markerCircleScale;
+extern float g_markerTextScale;
+extern float g_hudTextScale;
+extern float g_hudLineSpacing;
+extern float g_precTextScale;
+extern float g_precLineSpacing;
+
+extern std::atomic<int> g_calcId;
+extern std::atomic<bool> g_isCalculating;
+extern std::atomic<float> g_calcProgress;
+extern std::atomic<bool> g_isLStarDirty;
+extern std::chrono::steady_clock::time_point g_lastAutoSaveTime;
+
+extern bool g_showInputTimeline;
+extern bool g_showHudLabels;
+extern bool g_autoSaveEnabled;
+extern int g_autoSaveInterval;
+
+extern bool g_playAudio;
+
+extern std::atomic<uint64_t> g_actionsRevision;
+
+extern std::vector<double> g_vBase, g_vN, g_vF, g_vC, g_vNF, g_vNC, g_vFC, g_vNFC;
+
+inline std::string formatWindowVal(double val) {
+    if (std::abs(val) < 1e-9) return "0";
+    std::ostringstream oss;
+    oss << std::setprecision(6) << val;
+    return oss.str();
+}
+
+inline std::string formatWindowInput(const FrameAction& act) {
+    if (act.isWindowEmpty) return "";
+    return formatWindowVal(act.frameWindow);
+}
+
+// 生成二维 window 预设键：格式为 "if_window"，例如 "1_5" 或 "2_5"
+inline std::string makeWindowPresetKey(int ifCount, double val) {
+    if (ifCount < 1) ifCount = 1;
+    return std::to_string(ifCount) + "_" + formatWindowVal(val);
+}
+
+void loadModData();
+void saveSettings();
+void saveFrames();
+void updateTickCache();
+void doAutoSave(GJGameLevel* level);
+void triggerHUDRefresh();
+void resetCalcSettingsToDefault();
+void saveVisualSettings();
+void resetVisualSettingsToDefault();
+void triggerVisualRefresh();
+#pragma once
+#include <Geode/Geode.hpp>
+#include <matjson/std.hpp>
+#include <gdr/gdr.hpp>
+#include <string>
+#include <cmath>
+
+struct MyReplay : gdr::Replay<MyReplay, gdr::Input<>> {
+    MyReplay() : gdr::Replay<MyReplay, gdr::Input<>>("FrameCounter", 1) {}
+};
+
+struct FrameWindowPreset {
+    int ifCount = 1;                                        // 所属 I/F 维度 (Inputs per Frame)
+    double window = 1.0;
+    cocos2d::ccColor4F color = { 1.f, 1.f, 1.f, 1.f };
+    std::string customText = "";
+
+    // 手动实现 operator==，解决 ccColor4F 导致 Clang 隐式删除比较操作符的问题
+    bool operator==(const FrameWindowPreset& other) const {
+        return ifCount == other.ifCount &&
+            window == other.window &&
+            color.r == other.color.r &&
+            color.g == other.color.g &&
+            color.b == other.color.b &&
+            color.a == other.color.a &&
+            customText == other.customText;
+    }
+};
+
+// 分式与小数解析函数
+inline double parseWindowExpr(const std::string& text, double defaultVal = 1.0) {
+    if (text.empty()) return defaultVal;
+
+    auto slashPos = text.find('/');
+    if (slashPos != std::string::npos) {
+        std::string numStr = text.substr(0, slashPos);
+        std::string denStr = text.substr(slashPos + 1);
+        if (numStr.empty() || denStr.empty()) return defaultVal;
+        if (denStr.find('/') != std::string::npos) return defaultVal; // 防御多个斜杠
+
+        try {
+            double num = std::stod(numStr);
+            double den = std::stod(denStr);
+            if (std::abs(den) < 1e-9) return defaultVal; // 防除以 0
+            return num / den;
+        }
+        catch (...) {
+            return defaultVal;
+        }
+    }
+
+    try {
+        return std::stod(text);
+    }
+    catch (...) {
+        return defaultVal;
+    }
+}
+
+template <>
+struct matjson::Serialize<FrameWindowPreset> {
+    static geode::Result<FrameWindowPreset> fromJson(matjson::Value const& value) {
+        if (!value.isObject()) return geode::Err("Expected object");
+        FrameWindowPreset p;
+        if (value.contains("if")) {
+            p.ifCount = value["if"].asInt().unwrapOr(1);
+        }
+        else if (value.contains("swift")) {
+            int oldSw = value["swift"].asInt().unwrapOr(0);
+            p.ifCount = oldSw <= 0 ? 1 : (oldSw + 1);
+        }
+        else {
+            p.ifCount = 1;
+        }
+        if (p.ifCount < 1) p.ifCount = 1;
+
+        p.window = value["window"].asDouble().unwrapOr(1.0);
+        p.color.r = static_cast<float>(value["r"].asDouble().unwrapOr(1.0));
+        p.color.g = static_cast<float>(value["g"].asDouble().unwrapOr(1.0));
+        p.color.b = static_cast<float>(value["b"].asDouble().unwrapOr(1.0));
+        p.color.a = static_cast<float>(value["a"].asDouble().unwrapOr(1.0));
+        p.customText = value["customText"].asString().unwrapOr("");
+        return geode::Ok(p);
+    }
+    static matjson::Value toJson(FrameWindowPreset const& p) {
+        return matjson::makeObject({
+            {"if", p.ifCount},
+            {"window", p.window},
+            {"r", static_cast<double>(p.color.r)},
+            {"g", static_cast<double>(p.color.g)},
+            {"b", static_cast<double>(p.color.b)},
+            {"a", static_cast<double>(p.color.a)},
+            {"customText", p.customText}
+            });
+    }
+};
+
+struct LabelPreset {
+    int id = 1;
+    bool useIF = false;                                     // 是否处于 I/F 模式（独立统计 I/F，而非 Frame Window）
+    std::string minWindowStr = "";                          // Frame Window 最小值表达式
+    std::string maxWindowStr = "";                          // Frame Window 最大值表达式
+    std::string minIFStr = "";                              // I/F 最小值表达式
+    std::string maxIFStr = "";                              // I/F 最大值表达式
+    std::string text = "Label";
+    std::string audioPath = "";
+    cocos2d::ccColor4F color = { 1.f, 1.f, 1.f, 1.f };
+    bool showInHud = true;
+    double minVal = 0.0;
+    double maxVal = 999999.0;
+
+    void updateBounds() {
+        if (useIF) {
+            minVal = parseWindowExpr(minIFStr, 1.0);
+            maxVal = parseWindowExpr(maxIFStr, 999999.0);
+        }
+        else {
+            minVal = parseWindowExpr(minWindowStr, 0.0);
+            maxVal = parseWindowExpr(maxWindowStr, 999999.0);
+        }
+    }
+
+    // 手动实现 operator==，解决 ccColor4F 导致 Clang 隐式删除比较操作符的问题
+    bool operator==(const LabelPreset& other) const {
+        return id == other.id &&
+            useIF == other.useIF &&
+            minWindowStr == other.minWindowStr &&
+            maxWindowStr == other.maxWindowStr &&
+            minIFStr == other.minIFStr &&
+            maxIFStr == other.maxIFStr &&
+            text == other.text &&
+            audioPath == other.audioPath &&
+            color.r == other.color.r &&
+            color.g == other.color.g &&
+            color.b == other.color.b &&
+            color.a == other.color.a &&
+            showInHud == other.showInHud &&
+            minVal == other.minVal &&
+            maxVal == other.maxVal;
+    }
+};
+
+template <>
+struct matjson::Serialize<LabelPreset> {
+    static geode::Result<LabelPreset> fromJson(matjson::Value const& value) {
+        if (!value.isObject()) return geode::Err("Expected object");
+        LabelPreset p;
+        p.id = value["id"].asInt().unwrapOr(1);
+        p.useIF = value["useIF"].asBool().unwrapOr(value["useSwift"].asBool().unwrapOr(false));
+        p.minWindowStr = value["minW"].asString().unwrapOr("");
+        p.maxWindowStr = value["maxW"].asString().unwrapOr("");
+        p.minIFStr = value["minIF"].asString().unwrapOr(value["minSwift"].asString().unwrapOr(""));
+        p.maxIFStr = value["maxIF"].asString().unwrapOr(value["maxSwift"].asString().unwrapOr(""));
+        p.text = value["text"].asString().unwrapOr("1");
+        p.audioPath = value["audioPath"].asString().unwrapOr("");
+        p.color.r = static_cast<float>(value["r"].asDouble().unwrapOr(1.0));
+        p.color.g = static_cast<float>(value["g"].asDouble().unwrapOr(1.0));
+        p.color.b = static_cast<float>(value["b"].asDouble().unwrapOr(1.0));
+        p.color.a = static_cast<float>(value["a"].asDouble().unwrapOr(1.0));
+        p.showInHud = value["showInHud"].asBool().unwrapOr(false);
+        p.updateBounds();
+        return geode::Ok(p);
+    }
+    static matjson::Value toJson(LabelPreset const& p) {
+        return matjson::makeObject({
+            {"id", p.id},
+            {"useIF", p.useIF},
+            {"minW", p.minWindowStr},
+            {"maxW", p.maxWindowStr},
+            {"minIF", p.minIFStr},
+            {"maxIF", p.maxIFStr},
+            {"text", p.text},
+            {"audioPath", p.audioPath},
+            {"r", static_cast<double>(p.color.r)},
+            {"g", static_cast<double>(p.color.g)},
+            {"b", static_cast<double>(p.color.b)},
+            {"a", static_cast<double>(p.color.a)},
+            {"showInHud", p.showInHud}
+            });
+    }
+};
+
+struct FrameAction {
+    int frame = 0;
+    bool shouldDraw = true;
+    double frameWindow = 1.0;
+    bool isPlayer2 = false;
+    int ifCount = 1;                                        // 动作自带的 I/F，普通点击为 1
+    bool isHold = false;                                    // true = Hold , false = Release
+    bool isWindowEmpty = false;
+
+    bool operator==(const FrameAction& other) const = default;
+};
